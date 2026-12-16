@@ -227,6 +227,21 @@
   const toWM = (p) => [WM * rad(p.lng), WM * Math.log(Math.tan(Math.PI / 4 + rad(p.lat) / 2))];
   const fromWM = (x, y) => ({ lng: deg(x / WM), lat: deg(2 * Math.atan(Math.exp(y / WM)) - Math.PI / 2) });
   const lots = { list: [], center: null, loading: false };
+
+  // Ajuste fino (calibração): quanto a foto e os lotes estão deslocados em relação ao GPS.
+  // Em unidades do Web Mercator (x pro leste, y pro norte; ~1,07 m de chão por unidade aqui).
+  const CAL_DEFAULT = { photo: [0, 0], lots: [0, 0] };
+  const CAL = (() => {
+    try { const c = JSON.parse(localStorage.getItem('mapaa.cal')); if (c?.photo && c?.lots) return c; } catch {}
+    return { photo: [...CAL_DEFAULT.photo], lots: [...CAL_DEFAULT.lots] };
+  })();
+  const shiftWM = (p, d) => { const [x, y] = toWM(p); return fromWM(x + d[0], y + d[1]); };
+  function ringToLngLat(ring) {
+    return ring.map(([x, y]) => { const p = fromWM(x + CAL.lots[0], y + CAL.lots[1]); return [p.lng, p.lat]; });
+  }
+  function lotsGeoJSON() {
+    return { type: 'FeatureCollection', features: lots.list.map((l) => ({ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ringToLngLat(l.ring)] } })) };
+  }
   const lotHist = [];
   let lock = null;
   let streetRun = 0;
@@ -295,7 +310,7 @@
     const src = map.getSource('lot');
     if (!src) return;
     src.setData(lock
-      ? { type: 'Feature', geometry: { type: 'Polygon', coordinates: [lock.lot.ring.map(([x, y]) => { const p = fromWM(x, y); return [p.lng, p.lat]; })] } }
+      ? { type: 'Feature', geometry: { type: 'Polygon', coordinates: [ringToLngLat(lock.lot.ring)] } }
       : { type: 'FeatureCollection', features: [] });
   }
   function setLock(l, now) {
@@ -306,7 +321,9 @@
 
   function constrainToLot(raw, now) {
     if (!lots.list.length) return raw;
-    const [x, y] = toWM(raw);
+    // compara no "referencial dos lotes": posição na foto menos o deslocamento dos lotes
+    let [x, y] = toWM(raw);
+    x -= CAL.lots[0]; y -= CAL.lots[1];
     const here = lotAt(x, y);
     const key = here?.key || null;
     lotHist.push({ t: now, key });
@@ -336,7 +353,7 @@
       return raw;
     }
     const [cx, cy] = clampInto(lock.lot, x, y);
-    return { ...raw, ...fromWM(cx, cy) };
+    return { ...raw, ...fromWM(cx + CAL.lots[0], cy + CAL.lots[1]) };
   }
 
   let bestRecent = { acc: Infinity, t: 0 };
@@ -348,6 +365,8 @@
       speed: Number.isFinite(c.speed) ? c.speed : null,
       heading: Number.isFinite(c.heading) ? c.heading : null,
     };
+    if (state.onRawFix) state.onRawFix(raw); // calibração: GPS sem ajuste
+    Object.assign(raw, shiftWM(raw, CAL.photo)); // leva o GPS pro referencial da foto
     const first = !state.fix;
     if (!DEMO) setGps(raw.acc <= 15 ? 'ok' : 'weak', `GPS ±${Math.round(raw.acc)} m`);
 
@@ -487,6 +506,7 @@
       state.shown.lat += (target.lat - state.shown.lat) * k(POS_TAU);
     }
 
+    if (state.calib) { requestAnimationFrame(frame); return; }
     marker.setLngLat([state.shown.lng, state.shown.lat]);
     marker.setRotation(state.course);
 
@@ -563,5 +583,14 @@
     navigator.serviceWorker.register('sw.js');
   }
 
-  window.__mapaa = { state, map, lots, getLock: () => lock && { key: lock.lot.key, since: lock.since } }; // para testes
+  window.__mapaa = {
+    state, map, lots, marker, CAL, CAL_DEFAULT, toWM, fromWM, lotsGeoJSON, setLevel,
+    getLock: () => lock && { key: lock.lot.key, since: lock.since },
+    refreshLot: setLockOutline,
+  };
+  if (params.has('calibrar')) {
+    const s = document.createElement('script');
+    s.src = 'calib.js';
+    document.body.appendChild(s);
+  } // para testes
 })();

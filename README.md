@@ -16,3 +16,8 @@ Mapa de fotos aéreas de Campo Grande (GeoCG da prefeitura) que segue o GPS do c
   e, no Chrome do Android, use "Adicionar à tela inicial" / "Instalar app".
 
 As fotos vêm de https://geocg.campogrande.ms.gov.br (camada `sefaz:ortofotos`), carregadas ao vivo.
+
+## Calibração (temporária)
+
+Abra com `?calibrar`. Passo 1: parado num ponto conhecido, arraste o mapa até a seta ficar onde você está.
+Passo 2: arraste o tracejado dos lotes até bater com a foto. "Aplicar" salva no aparelho; "Copiar" gera o texto com os números.
