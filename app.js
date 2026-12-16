@@ -258,10 +258,10 @@
   function onGeoError(err) {
     if (err.code === 1) {
       setGps('off', 'Localização bloqueada');
-      showToast('Permita a localização para este site nas configurações do navegador e recarregue.');
+      showToast('Localização bloqueada. Libere para este site no navegador e toque no selo vermelho.');
     } else if (!state.fix) {
       setGps('off', 'Sem GPS');
-      showToast('Sem sinal de GPS ainda. Ligue a localização do celular.');
+      showToast('Sem GPS. Ligue a localização do celular e toque no selo vermelho.');
     }
   }
 
@@ -270,10 +270,17 @@
     if (!('geolocation' in navigator)) return showToast('Este navegador não tem GPS.');
     showToast('Procurando GPS…');
     setGps('wait', 'Procurando GPS');
-    navigator.geolocation.watchPosition(onFix, onGeoError, {
+    if (watchId != null) navigator.geolocation.clearWatch(watchId);
+    watchId = navigator.geolocation.watchPosition(onFix, onGeoError, {
       enableHighAccuracy: true, maximumAge: 0, timeout: 20000,
     });
   }
+  let watchId = null;
+  // Sem GPS: tocar no selo tenta de novo, e voltar pro app também
+  gpsEl.addEventListener('click', () => { if (!DEMO && gpsEl.classList.contains('off')) startGps(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!DEMO && document.visibilityState === 'visible' && gpsEl.classList.contains('off')) startGps();
+  });
 
   // Modo demonstração (?demo): um carro dando voltas no bairro
   function startDemo() {
