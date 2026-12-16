@@ -77,3 +77,19 @@ html, body {
 .maplibregl-ctrl-attrib a, .maplibregl-ctrl-attrib-inner { color: rgba(255,255,255,.7) !important; }
 .maplibregl-ctrl-attrib-button { filter: invert(1); opacity: .6; }
 #recenter[hidden], #toast[hidden] { display: none; }
+
+/* Indicador do GPS (canto superior esquerdo) */
+#gps {
+  position: fixed; left: calc(10px + env(safe-area-inset-left)); top: calc(14px + env(safe-area-inset-top));
+  font-size: 12px; font-weight: 600; padding: 5px 10px 5px 22px; border-radius: 12px;
+  background: rgba(18,22,28,.6); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+#gps::before {
+  content: ""; position: absolute; left: 9px; top: 50%; width: 7px; height: 7px; margin-top: -3.5px;
+  border-radius: 50%; background: #f5b400;
+}
+#gps.ok::before { background: #3ddc84; }
+#gps.weak::before { background: #f5b400; }
+#gps.off::before { background: #ff5a4e; }
+#gps.demo::before { background: #b18cff; }

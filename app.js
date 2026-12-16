@@ -96,6 +96,8 @@
   const compassSvg = compass.querySelector('svg');
   const recenterBtn = $('#recenter');
   const toast = $('#toast');
+  const gpsEl = $('#gps');
+  function setGps(cls, text) { gpsEl.className = cls; gpsEl.textContent = text; }
   let labelTimer = 0;
 
   function showToast(text, ms = 0) {
@@ -195,6 +197,7 @@
       t: performance.now(),
     };
     const first = !state.fix;
+    if (!DEMO) setGps(fix.acc <= 25 ? 'ok' : 'weak', `GPS ±${Math.round(fix.acc)} m`);
     state.prevFix = state.fix;
     state.fix = fix;
 
@@ -253,14 +256,20 @@
   }
 
   function onGeoError(err) {
-    if (err.code === 1) showToast('Permita o acesso à localização para o mapa te seguir.');
-    else showToast('Sem sinal de GPS ainda…');
+    if (err.code === 1) {
+      setGps('off', 'Localização bloqueada');
+      showToast('Permita a localização para este site nas configurações do navegador e recarregue.');
+    } else if (!state.fix) {
+      setGps('off', 'Sem GPS');
+      showToast('Sem sinal de GPS ainda. Ligue a localização do celular.');
+    }
   }
 
   function startGps() {
     if (DEMO) return startDemo();
     if (!('geolocation' in navigator)) return showToast('Este navegador não tem GPS.');
     showToast('Procurando GPS…');
+    setGps('wait', 'Procurando GPS');
     navigator.geolocation.watchPosition(onFix, onGeoError, {
       enableHighAccuracy: true, maximumAge: 0, timeout: 20000,
     });
@@ -285,7 +294,8 @@
       const noisy = move(p, Math.random() * 360, Math.random() * 3);
       onFix({ coords: { longitude: noisy.lng, latitude: noisy.lat, accuracy: 5, speed: null, heading: null } });
     }, 1000);
-    showToast('Modo demonstração', 2500);
+    setGps('demo', 'DEMO (simulado)');
+    showToast('Modo demonstração: posição falsa. Abra sem ?demo para usar seu GPS.', 4000);
   }
 
   // ---------- Animação ----------
