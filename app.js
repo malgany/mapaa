@@ -18,9 +18,9 @@
   const START = { lng: -54.5459, lat: -20.4728 }; // Maria Aparecida Pedrossian
   const ZOOM_MS = 1100;             // duração da troca de distância
   const POS_TAU = 0.35;             // suavização da posição (s)
-  const BEARING_TAU = 0.7;          // suavização da rotação (s)
-  const MIN_SPEED_FOR_HEADING = 0.8; // m/s: abaixo disso usa o deslocamento
-  const MIN_STEP_M = 6;             // metros andados para recalcular direção
+  const BEARING_TAU = 1.0;          // suavização da rotação (s)
+  const MIN_SPEED_FOR_HEADING = 1.5; // m/s: abaixo disso usa o deslocamento
+  const MIN_STEP_M = 12;            // metros andados para recalcular direção
   const COURSE_OFFSET = 0.28;       // no modo direção, você fica mais embaixo na tela
 
   const params = new URLSearchParams(location.search);
@@ -188,42 +188,69 @@
   const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
 
   // ---------- GPS ----------
+  // Filtro de Kalman simples (em graus, com variância em m²): junta os pontos
+  // ponderando pela precisão de cada um, para o marcador não pular pro vizinho.
+  const KF_Q = 3; // m²/s: quanto a posição pode mudar sozinha por segundo
+  const kf = { lat: 0, lng: 0, v: -1, t: 0 };
+  function kalman(lat, lng, acc, t) {
+    acc = Math.max(acc, 3);
+    if (kf.v < 0) { Object.assign(kf, { lat, lng, v: acc * acc, t }); return; }
+    const dt = Math.max(0, (t - kf.t) / 1000);
+    kf.t = t;
+    kf.v += dt * KF_Q * Math.max(1, (state.speed || 0) ** 2);
+    const K = kf.v / (kf.v + acc * acc);
+    kf.lat += K * (lat - kf.lat);
+    kf.lng += K * (lng - kf.lng);
+    kf.v *= 1 - K;
+  }
+
+  let bestRecent = { acc: Infinity, t: 0 };
   function onFix(pos) {
     const c = pos.coords;
-    const fix = {
+    const now = performance.now();
+    const raw = {
       lng: c.longitude, lat: c.latitude, acc: c.accuracy || 20,
       speed: Number.isFinite(c.speed) ? c.speed : null,
       heading: Number.isFinite(c.heading) ? c.heading : null,
-      t: performance.now(),
     };
     const first = !state.fix;
-    if (!DEMO) setGps(fix.acc <= 25 ? 'ok' : 'weak', `GPS ±${Math.round(fix.acc)} m`);
+    if (!DEMO) setGps(raw.acc <= 15 ? 'ok' : 'weak', `GPS ±${Math.round(raw.acc)} m`);
+
+    // Ponto bem pior que os recentes (ex.: veio do Wi-Fi/antena): ignora
+    if (now - bestRecent.t > 15000) bestRecent = { acc: Infinity, t: 0 };
+    if (!first && raw.acc > 40 && raw.acc > bestRecent.acc * 2.5) return;
+    if (raw.acc <= bestRecent.acc) bestRecent = { acc: raw.acc, t: now };
+
+    if (raw.speed != null) state.speed = raw.speed;
+    kalman(raw.lat, raw.lng, raw.acc, now);
+    const fix = { lng: kf.lng, lat: kf.lat, acc: Math.sqrt(kf.v), t: now, speed: raw.speed };
     state.prevFix = state.fix;
     state.fix = fix;
 
+    // velocidade estimada a partir dos pontos filtrados, se o GPS não informar
+    if (raw.speed == null && state.prevFix) {
+      const dt = (fix.t - state.prevFix.t) / 1000;
+      if (dt > 0) state.speed = 0.6 * (state.speed || 0) + 0.4 * (distance(state.prevFix, fix) / dt);
+    }
+
     // Direção do movimento (não para onde o celular aponta)
-    if (fix.speed != null && fix.speed >= MIN_SPEED_FOR_HEADING && fix.heading != null) {
-      state.course = fix.heading;
+    if (raw.speed != null && raw.speed >= MIN_SPEED_FOR_HEADING && raw.heading != null) {
+      state.course = raw.heading;
       state.anchor = fix;
     } else if (!state.anchor) {
       state.anchor = fix;
     } else {
       const d = distance(state.anchor, fix);
-      if (d >= Math.max(MIN_STEP_M, fix.acc * 0.6)) {
-        state.course = bearingBetween(state.anchor, fix);
+      if (d >= Math.max(MIN_STEP_M, raw.acc * 1.5)) {
+        // mistura com a direção anterior para não ficar balançando
+        const b = bearingBetween(state.anchor, fix);
+        state.course = (state.course + angleDiff(state.course, b) * 0.5 + 360) % 360;
         state.anchor = fix;
       }
     }
 
-    // velocidade estimada para prever o movimento entre um ponto e outro
-    if (fix.speed != null && fix.speed >= 0.5) {
-      fix.vel = { speed: fix.speed, course: fix.heading ?? state.course };
-    } else if (state.prevFix) {
-      const dt = (fix.t - state.prevFix.t) / 1000;
-      const d = distance(state.prevFix, fix);
-      const sp = dt > 0 ? d / dt : 0;
-      fix.vel = sp >= 0.5 && sp < 60 ? { speed: sp, course: bearingBetween(state.prevFix, fix) } : null;
-    }
+    // previsão entre um ponto e outro só de carro; a pé ela mais atrapalha
+    fix.vel = (state.speed || 0) >= 3 ? { speed: state.speed, course: state.course } : null;
 
     if (first) {
       state.shown = { lng: fix.lng, lat: fix.lat };
@@ -316,7 +343,7 @@
     if (state.fix) {
       let target = state.fix;
       if (state.fix.vel) {
-        const ahead = Math.min(1.5, (now - state.fix.t) / 1000) * state.fix.vel.speed;
+        const ahead = Math.min(1, (now - state.fix.t) / 1000) * state.fix.vel.speed;
         target = move(state.fix, state.fix.vel.course, ahead);
       }
       state.shown.lng += (target.lng - state.shown.lng) * k(POS_TAU);
