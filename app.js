@@ -204,6 +204,141 @@
     kf.v *= 1 - K;
   }
 
+  // ---------- Imóveis: segura a posição dentro do lote ----------
+  // Lotes da prefeitura (camada sefaz:imoveis_areas), buscados em volta de você.
+  // Regra: se o sinal ficou a maior parte dos últimos segundos dentro de um imóvel,
+  // a posição fica presa nele. Sinal caindo no vizinho ou no fundo é puxado de volta;
+  // sair pra rua é sempre permitido. Só muda pro outro imóvel depois de 2 minutos
+  // se o sinal estiver vindo principalmente de lá.
+  const LOT_URL = 'https://geocg.campogrande.ms.gov.br/geoserver/ows?service=WFS&version=2.0.0' +
+    '&request=GetFeature&typeNames=sefaz:imoveis_areas&outputFormat=application/json' +
+    '&srsName=EPSG:3857&propertyName=codelote,geom&bbox=';
+  const LOCK = {
+    gatherMs: 20000,   // janela para decidir que você está num imóvel
+    minHits: 4,        // pontos mínimos dentro dele nessa janela
+    share: 0.7,        // fração dos pontos dentro dele
+    holdMs: 120000,    // tempo mínimo preso antes de aceitar outro imóvel
+    switchMs: 30000,   // janela para ver se o sinal mudou de imóvel
+    switchShare: 0.6,
+    streetRelease: 3,  // pontos seguidos na rua soltam o imóvel
+    maxSpeed: 2,       // m/s: acima disso (correndo, de carro) segue o GPS
+  };
+  const WM = 6378137;
+  const toWM = (p) => [WM * rad(p.lng), WM * Math.log(Math.tan(Math.PI / 4 + rad(p.lat) / 2))];
+  const fromWM = (x, y) => ({ lng: deg(x / WM), lat: deg(2 * Math.atan(Math.exp(y / WM)) - Math.PI / 2) });
+  const lots = { list: [], center: null, loading: false };
+  const lotHist = [];
+  let lock = null;
+  let streetRun = 0;
+
+  async function loadLots(p) {
+    const [x, y] = toWM(p);
+    if (lots.loading || (lots.center && Math.hypot(x - lots.center[0], y - lots.center[1]) < 200)) return;
+    lots.loading = true;
+    const r = 400;
+    try {
+      const res = await fetch(LOT_URL + [x - r, y - r, x + r, y + r].map(Math.round).join(',') + ',EPSG:3857');
+      const d = await res.json();
+      const byKey = new Map();
+      for (const f of d.features || []) {
+        if (!f.geometry) continue;
+        const polys = f.geometry.type === 'MultiPolygon' ? f.geometry.coordinates : [f.geometry.coordinates];
+        for (const poly of polys) {
+          const ring = poly[0];
+          if (!ring || ring.length < 4) continue;
+          const key = ring.length + ':' + ring[0].join(',');
+          if (byKey.has(key)) continue; // frações do mesmo terreno
+          let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity, cx = 0, cy = 0;
+          for (const [px, py] of ring) {
+            minx = Math.min(minx, px); maxx = Math.max(maxx, px);
+            miny = Math.min(miny, py); maxy = Math.max(maxy, py);
+            cx += px; cy += py;
+          }
+          byKey.set(key, { key, ring, minx, miny, maxx, maxy, c: [cx / ring.length, cy / ring.length] });
+        }
+      }
+      lots.list = [...byKey.values()];
+      lots.center = [x, y];
+    } catch { /* sem lotes: segue só o GPS */ }
+    lots.loading = false;
+  }
+
+  function insideRing(x, y, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xi, yi] = ring[i], [xj, yj] = ring[j];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+  function lotAt(x, y) {
+    for (const l of lots.list) {
+      if (x >= l.minx && x <= l.maxx && y >= l.miny && y <= l.maxy && insideRing(x, y, l.ring)) return l;
+    }
+    return null;
+  }
+  // ponto do imóvel mais perto de (x, y), um pouco pra dentro da divisa
+  function clampInto(l, x, y) {
+    let best = null, bd = Infinity;
+    for (let i = 0; i < l.ring.length - 1; i++) {
+      const [ax, ay] = l.ring[i], [bx, by] = l.ring[i + 1];
+      const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / L2));
+      const px = ax + t * dx, py = ay + t * dy, d = (px - x) ** 2 + (py - y) ** 2;
+      if (d < bd) { bd = d; best = [px, py]; }
+    }
+    const vx = l.c[0] - best[0], vy = l.c[1] - best[1], L = Math.hypot(vx, vy) || 1, m = Math.min(1, L * 0.5);
+    return [best[0] + (vx / L) * m, best[1] + (vy / L) * m];
+  }
+
+  function setLockOutline() {
+    const src = map.getSource('lot');
+    if (!src) return;
+    src.setData(lock
+      ? { type: 'Feature', geometry: { type: 'Polygon', coordinates: [lock.lot.ring.map(([x, y]) => { const p = fromWM(x, y); return [p.lng, p.lat]; })] } }
+      : { type: 'FeatureCollection', features: [] });
+  }
+  function setLock(l, now) {
+    const changed = (lock?.lot.key || null) !== (l?.key || null);
+    lock = l ? { lot: l, since: now } : null;
+    if (changed) setLockOutline();
+  }
+
+  function constrainToLot(raw, now) {
+    if (!lots.list.length) return raw;
+    const [x, y] = toWM(raw);
+    const here = lotAt(x, y);
+    const key = here?.key || null;
+    lotHist.push({ t: now, key });
+    while (lotHist.length && now - lotHist[0].t > LOCK.holdMs) lotHist.shift();
+    const share = (k, win) => {
+      let n = 0, tot = 0;
+      for (const e of lotHist) if (now - e.t <= win) { tot++; if (e.key === k) n++; }
+      return [n, tot];
+    };
+
+    if ((state.speed || 0) >= LOCK.maxSpeed) { setLock(null, now); return raw; }
+    if (!here) { // na rua: sempre pode
+      if (++streetRun >= LOCK.streetRelease) setLock(null, now);
+      return raw;
+    }
+    streetRun = 0;
+    if (!lock) {
+      const [n, tot] = share(key, LOCK.gatherMs);
+      if (n >= LOCK.minHits && n / tot >= LOCK.share) setLock(here, now);
+      return raw;
+    }
+    if (key === lock.lot.key) return raw;
+    // sinal caiu em outro imóvel: só troca depois de 2 min, se ele dominar os últimos 30 s
+    const [n, tot] = share(key, LOCK.switchMs);
+    if (now - lock.since >= LOCK.holdMs && tot >= 3 && n / tot >= LOCK.switchShare) {
+      setLock(here, now);
+      return raw;
+    }
+    const [cx, cy] = clampInto(lock.lot, x, y);
+    return { ...raw, ...fromWM(cx, cy) };
+  }
+
   let bestRecent = { acc: Infinity, t: 0 };
   function onFix(pos) {
     const c = pos.coords;
@@ -222,7 +357,9 @@
     if (raw.acc <= bestRecent.acc) bestRecent = { acc: raw.acc, t: now };
 
     if (raw.speed != null) state.speed = raw.speed;
-    kalman(raw.lat, raw.lng, raw.acc, now);
+    loadLots(raw);
+    const kept = constrainToLot(raw, now);
+    kalman(kept.lat, kept.lng, raw.acc, now);
     const fix = { lng: kf.lng, lat: kf.lat, acc: Math.sqrt(kf.v), t: now, speed: raw.speed };
     state.prevFix = state.fix;
     state.fix = fix;
@@ -410,6 +547,10 @@
   // ---------- Início ----------
   setCourseUp(state.courseUp);
   map.on('load', () => {
+    // contorno discreto do imóvel em que a posição está presa
+    map.addSource('lot', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    map.addLayer({ id: 'lot-line', type: 'line', source: 'lot',
+      paint: { 'line-color': '#ffffff', 'line-opacity': 0.55, 'line-width': 1.5, 'line-dasharray': [2, 2] } });
     setLevel(state.level, false);
     levelLabel.classList.remove('show');
     startGps();
@@ -422,5 +563,5 @@
     navigator.serviceWorker.register('sw.js');
   }
 
-  window.__mapaa = { state, map }; // para testes
+  window.__mapaa = { state, map, lots, getLock: () => lock && { key: lock.lot.key, since: lock.since } }; // para testes
 })();
