@@ -230,7 +230,8 @@
 
   // Ajuste fino (calibração): quanto a foto e os lotes estão deslocados em relação ao GPS.
   // Em unidades do Web Mercator (x pro leste, y pro norte; ~1,07 m de chão por unidade aqui).
-  const CAL_DEFAULT = { photo: [0, 0], lots: [0, 0] };
+  // Medido pelo Tony em 16/12/2026 no Maria Aparecida Pedrossian (73 pontos de GPS parado).
+  const CAL_DEFAULT = { photo: [0.06, 5.83], lots: [2.32, -1.40] };
   const CAL = (() => {
     try { const c = JSON.parse(localStorage.getItem('mapaa.cal')); if (c?.photo && c?.lots) return c; } catch {}
     return { photo: [...CAL_DEFAULT.photo], lots: [...CAL_DEFAULT.lots] };
