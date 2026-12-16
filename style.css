@@ -1,0 +1,79 @@
+html, body {
+  margin: 0; height: 100%; overflow: hidden;
+  background: #12161c; color: #fff;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+#map { position: fixed; inset: 0; }
+
+/* Barra de distância */
+#levels {
+  position: fixed;
+  right: calc(10px + env(safe-area-inset-right));
+  top: 50%; transform: translateY(-50%);
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 6px 4px; border-radius: 22px;
+  background: rgba(18, 22, 28, .55);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+#levels button {
+  width: 36px; height: 36px; border: 0; padding: 0; background: none;
+  display: grid; place-items: center; cursor: pointer;
+}
+#levels button span {
+  display: block; width: 8px; height: 8px; border-radius: 50%;
+  background: rgba(255,255,255,.45);
+  transition: transform .25s ease, background .25s ease;
+}
+#levels button.active span { background: #fff; transform: scale(1.6); }
+#level-label {
+  position: absolute; right: 48px; top: 50%; transform: translateY(-50%);
+  font-size: 13px; font-weight: 600; letter-spacing: .02em; white-space: nowrap;
+  padding: 5px 10px; border-radius: 12px; background: rgba(18,22,28,.7);
+  opacity: 0; transition: opacity .3s ease; pointer-events: none;
+}
+#level-label.show { opacity: 1; }
+
+/* Botões redondos */
+#compass, #recenter {
+  position: fixed;
+  right: calc(10px + env(safe-area-inset-right));
+  width: 44px; height: 44px; border-radius: 50%; border: 0; padding: 0;
+  display: grid; place-items: center; cursor: pointer;
+  background: rgba(18, 22, 28, .55);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+#compass { top: calc(14px + env(safe-area-inset-top)); }
+#compass svg { transition: transform .15s linear; }
+#compass .n { fill: #ff5a4e; }
+#compass .s { fill: rgba(255,255,255,.85); }
+#compass.course { background: rgba(77,163,255,.85); }
+#compass.course .n { fill: #fff; }
+#compass.course .s { fill: rgba(255,255,255,.5); }
+
+#recenter { bottom: calc(18px + env(safe-area-inset-bottom)); }
+#recenter svg { fill: #4da3ff; stroke: #4da3ff; }
+
+/* Marcador da posição */
+.me { width: 44px; height: 44px; position: relative; pointer-events: none; }
+.me .acc {
+  position: absolute; left: 50%; top: 50%; border-radius: 50%;
+  background: rgba(77,163,255,.15); border: 1px solid rgba(77,163,255,.35);
+  transform: translate(-50%, -50%);
+}
+.me svg { position: absolute; inset: 0; filter: drop-shadow(0 1px 3px rgba(0,0,0,.6)); }
+
+#toast {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: calc(20px + env(safe-area-inset-bottom));
+  max-width: 80vw; text-align: center;
+  font-size: 13px; padding: 8px 14px; border-radius: 14px;
+  background: rgba(18,22,28,.8);
+}
+
+/* Atribuição discreta */
+.maplibregl-ctrl-attrib { font-size: 10px; background: rgba(18,22,28,.4) !important; }
+.maplibregl-ctrl-attrib a, .maplibregl-ctrl-attrib-inner { color: rgba(255,255,255,.7) !important; }
+.maplibregl-ctrl-attrib-button { filter: invert(1); opacity: .6; }
+#recenter[hidden], #toast[hidden] { display: none; }

@@ -1,0 +1,382 @@
+/* MAPAA: mapa de fotos aéreas que segue o GPS.
+ * Uma única animação por quadro controla centro, zoom, rotação e o marcador,
+ * para tudo andar suave e sem brigar entre si. */
+(() => {
+  'use strict';
+
+  // ---------- Configuração ----------
+  const ORTO_TILES =
+    'https://geocg.campogrande.ms.gov.br/geoserver/gwc/service/wmts/rest/' +
+    'sefaz:ortofotos//EPSG:900913/EPSG:900913:{z}/{y}/{x}?format=image/jpeg';
+
+  // Distâncias da barra (de cima pra baixo: mais perto -> mais longe)
+  const LEVELS = [
+    { name: 'Rua', zoom: 20.2 },
+    { name: 'Trecho', zoom: 18 },
+    { name: 'Bairro', zoom: 15.4 },
+  ];
+  const START = { lng: -54.5459, lat: -20.4728 }; // Maria Aparecida Pedrossian
+  const ZOOM_MS = 1100;             // duração da troca de distância
+  const POS_TAU = 0.35;             // suavização da posição (s)
+  const BEARING_TAU = 0.7;          // suavização da rotação (s)
+  const MIN_SPEED_FOR_HEADING = 0.8; // m/s: abaixo disso usa o deslocamento
+  const MIN_STEP_M = 6;             // metros andados para recalcular direção
+  const COURSE_OFFSET = 0.28;       // no modo direção, você fica mais embaixo na tela
+
+  const params = new URLSearchParams(location.search);
+  const DEMO = params.has('demo');
+
+  // ---------- Estado ----------
+  const state = {
+    level: Number(localStorage.getItem('mapaa.level') ?? 1),
+    courseUp: localStorage.getItem('mapaa.courseUp') === '1',
+    following: true,
+    fix: null,          // último ponto do GPS
+    prevFix: null,
+    anchor: null,       // ponto de referência para calcular direção andando
+    course: 0,          // direção do movimento (graus, 0 = norte)
+    shown: { lng: START.lng, lat: START.lat }, // posição suavizada desenhada
+    bearing: 0,
+    offset: 0,
+    zoom: null,
+    zoomAnim: null,
+  };
+  if (!(state.level in LEVELS)) state.level = 1;
+  state.zoom = LEVELS[state.level].zoom;
+
+  // ---------- Mapa ----------
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: {
+      version: 8,
+      sources: {
+        orto: {
+          type: 'raster',
+          tiles: [ORTO_TILES],
+          tileSize: 256,
+          minzoom: 10,
+          maxzoom: 21,
+          attribution: 'Fotos: Prefeitura de Campo Grande (GeoCG)',
+        },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#1b2027' } },
+        { id: 'orto', type: 'raster', source: 'orto', paint: { 'raster-fade-duration': 150 } },
+      ],
+    },
+    center: [START.lng, START.lat],
+    zoom: state.zoom,
+    maxZoom: 21.5,
+    minZoom: 11,
+    pitchWithRotate: false,
+    dragRotate: false,
+    touchPitch: false,
+    attributionControl: { compact: true },
+    fadeDuration: 150,
+  });
+  map.touchZoomRotate.disableRotation();
+
+  // Marcador: seta que aponta para onde você está indo + círculo de precisão
+  const meEl = document.createElement('div');
+  meEl.className = 'me';
+  meEl.innerHTML =
+    '<div class="acc"></div>' +
+    '<svg viewBox="0 0 44 44"><circle cx="22" cy="22" r="13" fill="#fff"/>' +
+    '<path d="M22 11 L30 30 L22 26 L14 30 Z" fill="#4da3ff"/></svg>';
+  const accEl = meEl.querySelector('.acc');
+  const marker = new maplibregl.Marker({ element: meEl, rotationAlignment: 'map' })
+    .setLngLat([START.lng, START.lat])
+    .addTo(map);
+
+  // ---------- UI ----------
+  const $ = (s) => document.querySelector(s);
+  const levelBtns = [...document.querySelectorAll('#levels button')];
+  const levelLabel = $('#level-label');
+  const compass = $('#compass');
+  const compassSvg = compass.querySelector('svg');
+  const recenterBtn = $('#recenter');
+  const toast = $('#toast');
+  let labelTimer = 0;
+
+  function showToast(text, ms = 0) {
+    toast.textContent = text;
+    toast.hidden = !text;
+    if (ms) setTimeout(() => { if (toast.textContent === text) toast.hidden = true; }, ms);
+  }
+
+  function setLevel(i, animate = true) {
+    state.level = i;
+    localStorage.setItem('mapaa.level', String(i));
+    levelBtns.forEach((b) => b.classList.toggle('active', Number(b.dataset.level) === i));
+    levelLabel.textContent = LEVELS[i].name;
+    levelLabel.style.top = levelBtns[i].offsetTop + levelBtns[i].offsetHeight / 2 + 'px';
+    levelLabel.classList.add('show');
+    clearTimeout(labelTimer);
+    labelTimer = setTimeout(() => levelLabel.classList.remove('show'), 1200);
+    const to = LEVELS[i].zoom;
+    const from = state.following ? state.zoom : map.getZoom();
+    state.zoomAnim = animate ? { from, to, t0: performance.now() } : null;
+    if (!animate) state.zoom = to;
+    if (!state.following) recenter();
+  }
+  levelBtns.forEach((b) => b.addEventListener('click', () => setLevel(Number(b.dataset.level))));
+
+  // Arrastar o dedo pela barra também troca a distância
+  $('#levels').addEventListener('touchmove', (e) => {
+    const t = e.touches[0];
+    const el = document.elementFromPoint(t.clientX, t.clientY)?.closest('#levels button');
+    if (el && Number(el.dataset.level) !== state.level) setLevel(Number(el.dataset.level));
+    e.preventDefault();
+  }, { passive: false });
+
+  function setCourseUp(on) {
+    state.courseUp = on;
+    localStorage.setItem('mapaa.courseUp', on ? '1' : '0');
+    compass.classList.toggle('course', on);
+  }
+  compass.addEventListener('click', () => {
+    setCourseUp(!state.courseUp);
+    if (!state.following) recenter();
+  });
+
+  function recenter() {
+    state.following = true;
+    recenterBtn.hidden = true;
+    state.bearing = map.getBearing();
+    state.zoom = map.getZoom();
+    state.zoomAnim = { from: state.zoom, to: LEVELS[state.level].zoom, t0: performance.now() };
+    // volta deslizando a partir de onde o mapa está
+    const c = map.getCenter();
+    state.camFrom = { lng: c.lng, lat: c.lat, t0: performance.now() };
+  }
+  recenterBtn.addEventListener('click', recenter);
+
+  // Mexeu no mapa com o dedo: para de seguir até tocar no botão
+  const stopFollow = (e) => {
+    if (!e.originalEvent || !state.following) return;
+    state.following = false;
+    state.zoomAnim = null;
+    recenterBtn.hidden = false;
+  };
+  map.on('dragstart', stopFollow);
+  map.on('zoomstart', stopFollow);
+
+  // ---------- Geometria ----------
+  const R = 6371008.8;
+  const rad = (d) => (d * Math.PI) / 180;
+  const deg = (r) => (r * 180) / Math.PI;
+  function distance(a, b) {
+    const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(h));
+  }
+  function bearingBetween(a, b) {
+    const y = Math.sin(rad(b.lng - a.lng)) * Math.cos(rad(b.lat));
+    const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) -
+      Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lng - a.lng));
+    return (deg(Math.atan2(y, x)) + 360) % 360;
+  }
+  function move(p, bearingDeg, meters) {
+    const d = meters / R, br = rad(bearingDeg), la = rad(p.lat), lo = rad(p.lng);
+    const la2 = Math.asin(Math.sin(la) * Math.cos(d) + Math.cos(la) * Math.sin(d) * Math.cos(br));
+    const lo2 = lo + Math.atan2(Math.sin(br) * Math.sin(d) * Math.cos(la), Math.cos(d) - Math.sin(la) * Math.sin(la2));
+    return { lat: deg(la2), lng: deg(lo2) };
+  }
+  const angleDiff = (a, b) => ((b - a + 540) % 360) - 180;
+  const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
+
+  // ---------- GPS ----------
+  function onFix(pos) {
+    const c = pos.coords;
+    const fix = {
+      lng: c.longitude, lat: c.latitude, acc: c.accuracy || 20,
+      speed: Number.isFinite(c.speed) ? c.speed : null,
+      heading: Number.isFinite(c.heading) ? c.heading : null,
+      t: performance.now(),
+    };
+    const first = !state.fix;
+    state.prevFix = state.fix;
+    state.fix = fix;
+
+    // Direção do movimento (não para onde o celular aponta)
+    if (fix.speed != null && fix.speed >= MIN_SPEED_FOR_HEADING && fix.heading != null) {
+      state.course = fix.heading;
+      state.anchor = fix;
+    } else if (!state.anchor) {
+      state.anchor = fix;
+    } else {
+      const d = distance(state.anchor, fix);
+      if (d >= Math.max(MIN_STEP_M, fix.acc * 0.6)) {
+        state.course = bearingBetween(state.anchor, fix);
+        state.anchor = fix;
+      }
+    }
+
+    // velocidade estimada para prever o movimento entre um ponto e outro
+    if (fix.speed != null && fix.speed >= 0.5) {
+      fix.vel = { speed: fix.speed, course: fix.heading ?? state.course };
+    } else if (state.prevFix) {
+      const dt = (fix.t - state.prevFix.t) / 1000;
+      const d = distance(state.prevFix, fix);
+      const sp = dt > 0 ? d / dt : 0;
+      fix.vel = sp >= 0.5 && sp < 60 ? { speed: sp, course: bearingBetween(state.prevFix, fix) } : null;
+    }
+
+    if (first) {
+      state.shown = { lng: fix.lng, lat: fix.lat };
+      showToast('');
+    }
+    prefetchAround(fix);
+  }
+
+  // Busca de antemão as fotos das distâncias mais longe, para a troca não mostrar buraco
+  let lastPrefetch = null;
+  function tileXY(p, z) {
+    const n = 2 ** z;
+    return [Math.floor(((p.lng + 180) / 360) * n),
+      Math.floor(((1 - Math.asinh(Math.tan(rad(p.lat))) / Math.PI) / 2) * n)];
+  }
+  function prefetchAround(p) {
+    // o servidor manda não guardar as fotos; só o service worker guarda, então sem ele não adianta
+    if (!navigator.serviceWorker?.controller) return;
+    if (lastPrefetch && distance(lastPrefetch, p) < 250) return;
+    lastPrefetch = { lng: p.lng, lat: p.lat };
+    for (const [z, r] of [[14, 1], [15, 2], [16, 2], [17, 2]]) {
+      const [cx, cy] = tileXY(p, z);
+      for (let x = cx - r; x <= cx + r; x++) {
+        for (let y = cy - r; y <= cy + r; y++) {
+          const url = ORTO_TILES.replace('{z}', z).replace('{x}', x).replace('{y}', y);
+          fetch(url, { mode: 'cors' }).catch(() => {});
+        }
+      }
+    }
+  }
+
+  function onGeoError(err) {
+    if (err.code === 1) showToast('Permita o acesso à localização para o mapa te seguir.');
+    else showToast('Sem sinal de GPS ainda…');
+  }
+
+  function startGps() {
+    if (DEMO) return startDemo();
+    if (!('geolocation' in navigator)) return showToast('Este navegador não tem GPS.');
+    showToast('Procurando GPS…');
+    navigator.geolocation.watchPosition(onFix, onGeoError, {
+      enableHighAccuracy: true, maximumAge: 0, timeout: 20000,
+    });
+  }
+
+  // Modo demonstração (?demo): um carro dando voltas no bairro
+  function startDemo() {
+    const route = [
+      { lng: -54.54585, lat: -20.47460 }, { lng: -54.54585, lat: -20.47283 },
+      { lng: -54.54400, lat: -20.47283 }, { lng: -54.54400, lat: -20.47460 },
+    ];
+    let seg = 0, p = { ...route[0] };
+    const speed = 9; // m/s (~32 km/h)
+    setInterval(() => {
+      let left = speed;
+      while (left > 0) {
+        const tgt = route[(seg + 1) % route.length];
+        const d = distance(p, tgt);
+        if (d <= left) { p = { ...tgt }; left -= d; seg = (seg + 1) % route.length; }
+        else { p = move(p, bearingBetween(p, tgt), left); left = 0; }
+      }
+      const noisy = move(p, Math.random() * 360, Math.random() * 3);
+      onFix({ coords: { longitude: noisy.lng, latitude: noisy.lat, accuracy: 5, speed: null, heading: null } });
+    }, 1000);
+    showToast('Modo demonstração', 2500);
+  }
+
+  // ---------- Animação ----------
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    const k = (tau) => 1 - Math.exp(-dt / tau);
+
+    // posição prevista: último ponto + velocidade desde então (no máximo 1,5 s)
+    if (state.fix) {
+      let target = state.fix;
+      if (state.fix.vel) {
+        const ahead = Math.min(1.5, (now - state.fix.t) / 1000) * state.fix.vel.speed;
+        target = move(state.fix, state.fix.vel.course, ahead);
+      }
+      state.shown.lng += (target.lng - state.shown.lng) * k(POS_TAU);
+      state.shown.lat += (target.lat - state.shown.lat) * k(POS_TAU);
+    }
+
+    marker.setLngLat([state.shown.lng, state.shown.lat]);
+    marker.setRotation(state.course);
+
+    if (state.following) {
+      // zoom suave entre as distâncias
+      if (state.zoomAnim) {
+        const t = Math.min(1, (now - state.zoomAnim.t0) / ZOOM_MS);
+        state.zoom = state.zoomAnim.from + (state.zoomAnim.to - state.zoomAnim.from) * easeInOut(t);
+        if (t >= 1) state.zoomAnim = null;
+      }
+      const targetBearing = state.courseUp ? state.course : 0;
+      state.bearing += angleDiff(state.bearing, targetBearing) * k(BEARING_TAU);
+      state.offset += ((state.courseUp ? COURSE_OFFSET : 0) - state.offset) * k(0.5);
+
+      let center = [state.shown.lng, state.shown.lat];
+      if (state.camFrom) {
+        const t = Math.min(1, (now - state.camFrom.t0) / 700);
+        const e = easeInOut(t);
+        center = [
+          state.camFrom.lng + (center[0] - state.camFrom.lng) * e,
+          state.camFrom.lat + (center[1] - state.camFrom.lat) * e,
+        ];
+        if (t >= 1) state.camFrom = null;
+      }
+      const h = map.getContainer().clientHeight;
+      map.jumpTo({
+        center, zoom: state.zoom, bearing: state.bearing,
+        padding: { top: h * state.offset, bottom: 0, left: 0, right: 0 },
+      });
+    }
+
+    // bússola mostra onde fica o norte
+    compassSvg.style.transform = `rotate(${-map.getBearing()}deg)`;
+
+    // círculo de precisão em pixels
+    if (state.fix) {
+      const mpp = (156543.03392 * Math.cos(rad(state.shown.lat))) / 2 ** map.getZoom();
+      const px = Math.min(400, (2 * state.fix.acc) / mpp);
+      accEl.style.width = accEl.style.height = px + 'px';
+      accEl.style.display = px > 30 ? '' : 'none';
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // ---------- Tela sempre ligada ----------
+  let wakeLock = null;
+  async function keepAwake() {
+    try {
+      if ('wakeLock' in navigator && !wakeLock && document.visibilityState === 'visible') {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      }
+    } catch { /* sem suporte ou negado */ }
+  }
+  document.addEventListener('visibilitychange', keepAwake);
+  document.addEventListener('pointerdown', keepAwake, { once: true });
+
+  // ---------- Início ----------
+  setCourseUp(state.courseUp);
+  map.on('load', () => {
+    setLevel(state.level, false);
+    levelLabel.classList.remove('show');
+    startGps();
+    keepAwake();
+    requestAnimationFrame(frame);
+  });
+  window.addEventListener('resize', () => map.resize());
+
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js');
+  }
+
+  window.__mapaa = { state, map }; // para testes
+})();
