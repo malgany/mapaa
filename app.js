@@ -24,6 +24,10 @@
   const COURSE_OFFSET = 0.28;       // no modo direção, você fica mais embaixo na tela
 
   const params = new URLSearchParams(location.search);
+  const DPR = window.devicePixelRatio || 1;
+  const SHARP = DPR >= 1.5;
+  // 1 pixel da foto ≈ 1 pixel da tela: 256 em tela comum, 128 em 2x, 64 em 3x
+  const TILE_CSS = DPR >= 2.5 ? 64 : DPR >= 1.5 ? 128 : 256;
   const DEMO = params.has('demo');
 
   // ---------- Estado ----------
@@ -53,7 +57,9 @@
         orto: {
           type: 'raster',
           tiles: [ORTO_TILES],
-          tileSize: 256,
+          // Em tela de alta densidade, declarar 128 faz o mapa pedir fotos um nível
+          // mais detalhado (o celular mostra cada pixel da foto em ~1 pixel da tela).
+          tileSize: TILE_CSS,
           minzoom: 10,
           maxzoom: 21,
           attribution: 'Fotos: Prefeitura de Campo Grande (GeoCG)',
@@ -428,7 +434,7 @@
     if (!navigator.serviceWorker?.controller) return;
     if (lastPrefetch && distance(lastPrefetch, p) < 250) return;
     lastPrefetch = { lng: p.lng, lat: p.lat };
-    for (const [z, r] of [[14, 1], [15, 2], [16, 2], [17, 2]]) {
+    for (const [z, r] of (TILE_CSS === 64 ? [[16, 1], [17, 2], [18, 3]] : SHARP ? [[15, 1], [16, 2], [17, 3]] : [[14, 1], [15, 2], [16, 2], [17, 2]])) {
       const [cx, cy] = tileXY(p, z);
       for (let x = cx - r; x <= cx + r; x++) {
         for (let y = cy - r; y <= cy + r; y++) {

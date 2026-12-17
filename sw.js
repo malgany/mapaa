@@ -1,5 +1,5 @@
 // Guarda o app para abrir offline e as fotos já vistas para carregar mais rápido.
-const APP = 'mapaa-app-v7';
+const APP = 'mapaa-app-v8';
 const TILES = 'mapaa-tiles-v1';
 const MAX_TILES = 3000;
 const SHELL = [
